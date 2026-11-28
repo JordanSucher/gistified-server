@@ -22,7 +22,7 @@ DB_CONN = {
 
 # Sent with Resend (resend.com). The sender's domain must be verified there.
 RESEND_API_KEY = os.getenv("RESEND_API_KEY")
-DIGEST_FROM = os.getenv("DIGEST_FROM", "Gistified <digest@jordansucher.com>")
+DIGEST_FROM = os.getenv("DIGEST_FROM", "Hearsay <digest@jordansucher.com>")
 SITE_URL = os.getenv("GISTIFIED_SITE_URL", "https://podcasts.jordansucher.com")
 
 # Weekly digests go out on this day (Monday=0 ... Sunday=6), with the past 7 days.
@@ -36,7 +36,7 @@ FALLBACK_INTROS = [
 ]
 
 EDITOR_PROMPT = """
-You write the two-sentence opener of a podcast digest email called Gistified.
+You write the two-sentence opener of a podcast digest email called Hearsay.
 Voice: warm, dry wit, like a smart friend who listened for you. No exclamation
 marks, no emojis, no cliches like "dive in" or "buckle up". Mention one or two of
 the specific topics below so it feels personal. Under 40 words. Plain text only.
@@ -131,7 +131,7 @@ def _subject(digest):
     if len(first) > 60:
         first = first[:57].rstrip() + "…"
     more = len(digest["summaries"]) - 1
-    label = "Your week in podcasts" if digest["days"] == 7 else "Today's gist"
+    label = "This week's hearsay" if digest["days"] == 7 else "Today's hearsay"
     return f"{label}: {first}" + (f" + {more} more" if more else "")
 
 
@@ -162,7 +162,7 @@ def _render(digest, note):
             {''.join(f'<li style="margin-bottom:6px;">{escape(t)}</li>' for t in takeaways)}
           </ul>
           {''.join(f'<p style="margin:12px 0 0 0;padding:10px 14px;background:#f5f3ff;border-left:3px solid #6d28d9;font-style:italic;color:#374151;">{escape(q)}</p>' for q in quotes)}
-          <p style="margin:12px 0 0 0;"><a href="{link}" style="color:#6d28d9;font-weight:600;text-decoration:none;">Read the full gist &rarr;</a></p>
+          <p style="margin:12px 0 0 0;"><a href="{link}" style="color:#6d28d9;font-weight:600;text-decoration:none;">Read the whole thing &rarr;</a></p>
         </td></tr>""")
 
     return f"""<!DOCTYPE html>
@@ -170,14 +170,14 @@ def _render(digest, note):
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;padding:28px;">
     <tr><td>
-      <div style="font-size:22px;font-weight:800;color:#111827;">Gistified</div>
+      <div style="font-size:22px;font-weight:800;color:#111827;">Hearsay</div>
       <p style="font-size:16px;color:#111827;margin:18px 0 6px 0;">Hi {escape(first_name)},</p>
       <p style="font-size:16px;color:#374151;line-height:1.5;margin:0;">{escape(note)}</p>
       <p style="font-size:14px;color:#6b7280;margin:12px 0 0 0;">{n} new {'episode' if n == 1 else 'episodes'} {span}.</p>
     </td></tr>
     {''.join(cards)}
     <tr><td style="padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#9ca3af;line-height:1.5;">
-      You're getting this because your Gistified digest is set to {'weekly' if digest['days'] == 7 else 'daily'}.
+      You're getting this because your Hearsay digest is set to {'weekly' if digest['days'] == 7 else 'daily'}.
       <a href="{SITE_URL}/settings" style="color:#6b7280;">Change how often</a>.
     </td></tr>
   </table>
