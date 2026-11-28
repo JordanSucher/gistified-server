@@ -1,11 +1,15 @@
 from airflow import DAG
 from airflow.operators.python import PythonOperator
-from datetime import datetime, timedelta
-import psycopg2
+from datetime import datetime, timedelta, timezone
+from html import escape
+import logging
 import os
 import json
+import random
+import psycopg2
 import requests
 
+from utils.dag_functions import get_llm_client, _chat, _strip_code_fence
 
 # Database connection settings
 DB_CONN = {
@@ -18,127 +22,226 @@ DB_CONN = {
 
 MAILJET_API_KEY = os.getenv("MJ_APIKEY_PUBLIC")
 MAILJET_API_SECRET = os.getenv("MJ_APIKEY_PRIVATE")
-MAILJET_SENDER_EMAIL = "jsucher@gmail.com"
+# Sender must be verified in Mailjet; set MAILJET_SENDER_EMAIL in the server .env
+MAILJET_SENDER_EMAIL = os.getenv("MAILJET_SENDER_EMAIL")
 MAILJET_SENDER_NAME = "Gistified"
+SITE_URL = os.getenv("GISTIFIED_SITE_URL", "https://podcasts.jordansucher.com")
+
+# Weekly digests go out on this day (Monday=0 ... Sunday=6), with the past 7 days.
+WEEKLY_DIGEST_WEEKDAY = 6
+
+FALLBACK_INTROS = [
+    "Your podcasts talked so you didn't have to. Here's what they said.",
+    "Hours of audio, boiled down to the good bits. Pour a coffee.",
+    "The hosts rambled, we took notes. You're welcome.",
+    "Everything your earbuds missed, in the time it takes to toast a bagel.",
+]
+
+EDITOR_PROMPT = """
+You write the two-sentence opener of a podcast digest email called Gistified.
+Voice: warm, dry wit, like a smart friend who listened for you. No exclamation
+marks, no emojis, no cliches like "dive in" or "buckle up". Mention one or two of
+the specific topics below so it feels personal. Under 40 words. Plain text only.
+"""
+
+
+def _digest_kind(run_date):
+    return "weekly" if run_date.weekday() == WEEKLY_DIGEST_WEEKDAY else None
+
 
 def fetch_users(**kwargs):
-    """Fetch all users with 'daily' email preference."""
+    """Users due an email today: daily users every day, weekly users on the weekly day."""
+    conf = (kwargs.get("dag_run") and kwargs["dag_run"].conf) or {}
+    run_date = datetime.now(timezone.utc)
+    prefs = ["daily"]
+    if _digest_kind(run_date) == "weekly" or conf.get("include_weekly"):
+        prefs.append("weekly")
+
     with psycopg2.connect(**DB_CONN) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, name, email FROM \"User\" WHERE \"emailPreference\" = 'daily'")
-            users = [{"id": row[0], "name": row[1], "email": row[2]} for row in cur.fetchall()]
+            cur.execute(
+                'SELECT id, name, email, "emailPreference" FROM "User" WHERE "emailPreference"::text = ANY(%s)',
+                (prefs,),
+            )
+            users = [{"id": r[0], "name": r[1], "email": r[2], "pref": r[3]} for r in cur.fetchall()]
 
-    if not users:
-        print("⚠️ No users found for daily email digest.")
+    if conf.get("only_email"):
+        users = [u for u in users if u["email"] == conf["only_email"]]
+    logging.info(f"{len(users)} users due a digest ({', '.join(prefs)})")
     kwargs["ti"].xcom_push(key="users", value=users)
-    return users
+    return len(users)
+
+
+def _parse(content):
+    try:
+        data = json.loads(_strip_code_fence(content or ""))
+        return data if isinstance(data, dict) else None
+    except ValueError:
+        return None
 
 
 def fetch_summaries(**kwargs):
-    """Fetch summaries from the last 24 hours for each user's subscriptions."""
-    users = kwargs["ti"].xcom_pull(task_ids="fetch_users", key="users")
-
-    if not users:
-        print("⚠️ No users to send emails to.")
-        return []
-
-    summaries_by_user = {}
-
-    def safe_json_load(json_str):
-        try:
-            json_str = json_str.replace("```json", "").replace("```", "")
-            return json.loads(json_str) if json_str else None
-        except json.JSONDecodeError:
-            return None
-
+    """Summaries of episodes published in each user's window (1 day, or 7 for weekly)."""
+    users = kwargs["ti"].xcom_pull(task_ids="fetch_users", key="users") or []
+    digests = []
 
     with psycopg2.connect(**DB_CONN) as conn:
         with conn.cursor() as cur:
             for user in users:
+                days = 7 if user["pref"] == "weekly" else 1
                 cur.execute("""
-                    SELECT s.id, s.content, e.title AS episode_title, e.url AS episode_url, 
-                           p.title AS publication_title, p.imageurl AS publication_image
-                    FROM \"Summary\" s
-                    JOIN \"Episode\" e ON s.\"episodeId\" = e.id
-                    JOIN \"Publication\" p ON e.\"publicationId\" = p.id
-                    JOIN \"Subscription\" sub ON sub.\"publicationId\" = p.id
-                    WHERE sub.\"userId\" = %s AND e.\"publishedAt\" >= NOW() - INTERVAL '1 day'
-                """, (user["id"],))
+                    SELECT s.id, s.content, e.title, p.title, p.imageurl
+                    FROM "Summary" s
+                    JOIN "Episode" e ON s."episodeId" = e.id
+                    JOIN "Publication" p ON e."publicationId" = p.id
+                    JOIN "Subscription" sub ON sub."publicationId" = p.id
+                    WHERE sub."userId" = %s AND s.status = 'published'
+                      AND e."publishedAt" >= NOW() - make_interval(days => %s)
+                    ORDER BY e."publishedAt" DESC
+                """, (user["id"], days))
+                items = []
+                for sid, content, ep_title, pub_title, image in cur.fetchall():
+                    data = _parse(content)
+                    if data:
+                        items.append({"id": sid, "content": data, "episode_title": ep_title,
+                                      "publication_title": pub_title, "publication_image": image})
+                if items:
+                    digests.append({"user": user, "days": days, "summaries": items})
 
-                summaries = [{
-                    "id": row[0],
-                    "content": safe_json_load(row[1]),  # Parse JSON content
-                    "episode_title": row[2],
-                    "episode_url": row[3],
-                    "publication_title": row[4],
-                    "publication_image": row[5]
-                } for row in cur.fetchall()]
+    logging.info(f"{len(digests)} digests to send")
+    kwargs["ti"].xcom_push(key="digests", value=digests)
+    return len(digests)
 
-                summaries = [summary for summary in summaries if summary["content"]]
 
-                if summaries:
-                    summaries_by_user[user["email"]] = summaries
+def _editor_note(summaries, days):
+    """A short, specific opener from the LLM; a canned one if that fails."""
+    kind = "weekly digest (the past 7 days)" if days == 7 else "daily digest (today)"
+    topics = f"This is a {kind}. Episodes:\n" + "\n".join(f"- {s['publication_title']}: {s['episode_title']}" for s in summaries[:8])
+    try:
+        note = _chat(get_llm_client(), EDITOR_PROMPT, topics, 200).strip().strip('"')
+        if 10 < len(note) < 400:
+            return note
+    except Exception as e:
+        logging.warning(f"Editor's note fell back to a canned line: {e}")
+    return random.choice(FALLBACK_INTROS)
 
-    kwargs["ti"].xcom_push(key="summaries_by_user", value=summaries_by_user)
-    return summaries_by_user
+
+def _subject(digest):
+    first = digest["summaries"][0]["episode_title"]
+    if len(first) > 60:
+        first = first[:57].rstrip() + "…"
+    more = len(digest["summaries"]) - 1
+    label = "Your week in podcasts" if digest["days"] == 7 else "Today's gist"
+    return f"{label}: {first}" + (f" + {more} more" if more else "")
+
+
+def _render(digest, note):
+    user = digest["user"]
+    first_name = (user.get("name") or "").split(" ")[0] or "there"
+    n = len(digest["summaries"])
+    span = "this week" if digest["days"] == 7 else "since yesterday"
+
+    cards = []
+    for s in digest["summaries"]:
+        c = s["content"]
+        takeaways = [t for t in c.get("takeaways", []) if isinstance(t, str)][:3]
+        quotes = [q for q in c.get("quotes", []) if isinstance(q, str)][:1]
+        link = f"{SITE_URL}/summaries/{s['id']}"
+        img = (f'<img src="{escape(s["publication_image"])}" width="56" height="56" alt="" '
+               f'style="border-radius:8px;display:block;" />') if s.get("publication_image") else ""
+        cards.append(f"""
+        <tr><td style="padding:20px 0;border-top:1px solid #eee;">
+          <table role="presentation" cellpadding="0" cellspacing="0"><tr>
+            <td valign="top" style="padding-right:12px;">{img}</td>
+            <td valign="top">
+              <div style="font-size:12px;color:#6b7280;text-transform:uppercase;letter-spacing:.04em;">{escape(s['publication_title'])}</div>
+              <a href="{link}" style="font-size:18px;font-weight:700;color:#111827;text-decoration:none;line-height:1.3;">{escape(s['episode_title'])}</a>
+            </td>
+          </tr></table>
+          <ul style="margin:12px 0 0 0;padding-left:20px;color:#1f2937;font-size:15px;line-height:1.5;">
+            {''.join(f'<li style="margin-bottom:6px;">{escape(t)}</li>' for t in takeaways)}
+          </ul>
+          {''.join(f'<p style="margin:12px 0 0 0;padding:10px 14px;background:#f5f3ff;border-left:3px solid #6d28d9;font-style:italic;color:#374151;">{escape(q)}</p>' for q in quotes)}
+          <p style="margin:12px 0 0 0;"><a href="{link}" style="color:#6d28d9;font-weight:600;text-decoration:none;">Read the full gist &rarr;</a></p>
+        </td></tr>""")
+
+    return f"""<!DOCTYPE html>
+<html><body style="margin:0;background:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center" style="padding:24px 12px;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:600px;background:#ffffff;border-radius:12px;padding:28px;">
+    <tr><td>
+      <div style="font-size:22px;font-weight:800;color:#111827;">Gistified</div>
+      <p style="font-size:16px;color:#111827;margin:18px 0 6px 0;">Hi {escape(first_name)},</p>
+      <p style="font-size:16px;color:#374151;line-height:1.5;margin:0;">{escape(note)}</p>
+      <p style="font-size:14px;color:#6b7280;margin:12px 0 0 0;">{n} new {'episode' if n == 1 else 'episodes'} {span}.</p>
+    </td></tr>
+    {''.join(cards)}
+    <tr><td style="padding-top:20px;border-top:1px solid #eee;font-size:12px;color:#9ca3af;line-height:1.5;">
+      You're getting this because your Gistified digest is set to {'weekly' if digest['days'] == 7 else 'daily'}.
+      <a href="{SITE_URL}/settings" style="color:#6b7280;">Change how often</a>.
+    </td></tr>
+  </table>
+</td></tr></table>
+</body></html>"""
+
+
+def _plain_text(digest, note):
+    lines = [note, ""]
+    for s in digest["summaries"]:
+        lines.append(f"{s['publication_title']}: {s['episode_title']}")
+        lines += [f"  - {t}" for t in s["content"].get("takeaways", [])[:3] if isinstance(t, str)]
+        lines.append(f"  {SITE_URL}/summaries/{s['id']}")
+        lines.append("")
+    return "\n".join(lines)
+
 
 def send_email(**kwargs):
-    """Send daily email digests via Mailjet."""
-    summaries_by_user = kwargs["ti"].xcom_pull(task_ids="fetch_summaries", key="summaries_by_user")
-
-    if not summaries_by_user:
-        print("⚠️ No summaries to send. Skipping email.")
+    """Send each digest with Mailjet. Trigger with conf {"dry_run": true} to only
+    write the emails to /tmp/digest_preview_*.html."""
+    conf = (kwargs.get("dag_run") and kwargs["dag_run"].conf) or {}
+    digests = kwargs["ti"].xcom_pull(task_ids="fetch_summaries", key="digests") or []
+    if not digests:
+        logging.info("No summaries to send. Skipping email.")
         return
 
-    mailjet_url = "https://api.mailjet.com/v3.1/send"
-    headers = {"Content-Type": "application/json"}
+    if not conf.get("dry_run") and not MAILJET_SENDER_EMAIL:
+        raise RuntimeError("MAILJET_SENDER_EMAIL is not set in the server .env")
 
-    for user_email, summaries in summaries_by_user.items():
-        email_body = "<h1>Gistified Daily Summary</h1>"
+    failures = 0
+    for digest in digests:
+        email = digest["user"]["email"]
+        note = _editor_note(digest["summaries"], digest["days"])
+        html, subject = _render(digest, note), _subject(digest)
 
-        for summary in summaries:
-            email_body += f"""
-            <div style="display: flex; align-items: center; margin-bottom: 10px;">
-                <img src="{summary['publication_image']}" style="width: 60px; height: 60px; margin-right: 10px;" />
-                <div>
-                    <a href="https://gistified.vercel.app/summaries/{summary['id']}">
-                        <h2 style="margin: 0;">{summary['episode_title']}</h2>
-                    </a>
-                    <h3 style="margin: 0;">{summary['publication_title']}</h3>
-                </div>
-            </div>
-            <ul>
-            """
+        if conf.get("dry_run"):
+            path = f"/tmp/digest_preview_{digest['user']['id']}.html"
+            with open(path, "w") as f:
+                f.write(html)
+            logging.info(f"Dry run: wrote '{subject}' for user {digest['user']['id']} to {path}")
+            continue
 
-            for takeaway in summary["content"].get("takeaways", []):
-                email_body += f"<li>{takeaway}</li>"
-
-            email_body += "</ul>"
-
-        payload = {
-            "Messages": [
-                {
-                    "From": {
-                        "Email": MAILJET_SENDER_EMAIL,
-                        "Name": MAILJET_SENDER_NAME
-                    },
-                    "To": [{"Email": user_email}],
-                    "Subject": "Gistified Daily Summary",
-                    "TextPart": "Your daily podcast digest from Gistified",
-                    "HTMLPart": email_body
-                }
-            ]
-        }
-
-        response = requests.post(mailjet_url, auth=(MAILJET_API_KEY, MAILJET_API_SECRET), headers=headers, json=payload)
-
+        response = requests.post(
+            "https://api.mailjet.com/v3.1/send",
+            auth=(MAILJET_API_KEY, MAILJET_API_SECRET),
+            json={"Messages": [{
+                "From": {"Email": MAILJET_SENDER_EMAIL, "Name": MAILJET_SENDER_NAME},
+                "To": [{"Email": email}],
+                "Subject": subject,
+                "TextPart": _plain_text(digest, note),
+                "HTMLPart": html,
+            }]},
+            timeout=30,
+        )
         if response.status_code != 200:
-            print(f"❌ Failed to send email to {user_email}: {response.text}")
+            failures += 1
+            logging.error(f"Failed to send digest to user {digest['user']['id']}: {response.text[:300]}")
         else:
-            print(f"✅ Email sent to {user_email}")
+            logging.info(f"Digest sent to user {digest['user']['id']}")
+
+    if failures:
+        raise RuntimeError(f"{failures} digest(s) failed to send")
 
 
-# Define DAG
 default_args = {
     "owner": "airflow",
     "start_date": datetime(2025, 2, 22),
@@ -149,28 +252,13 @@ default_args = {
 dag = DAG(
     "send_daily_email_digest",
     default_args=default_args,
-    description="Send a daily email digest to users subscribed to podcasts.",
-    schedule_interval="0 15 * * *",  # ✅ Runs every day at 15:00 UTC
+    description="Daily digest email; weekly digest users get theirs on Sundays.",
+    schedule_interval="0 15 * * *",  # every day at 15:00 UTC
     catchup=False,
 )
 
-fetch_users_task = PythonOperator(
-    task_id="fetch_users",
-    python_callable=fetch_users,
-    dag=dag,
-)
+fetch_users_task = PythonOperator(task_id="fetch_users", python_callable=fetch_users, dag=dag)
+fetch_summaries_task = PythonOperator(task_id="fetch_summaries", python_callable=fetch_summaries, dag=dag)
+send_email_task = PythonOperator(task_id="send_email", python_callable=send_email, dag=dag)
 
-fetch_summaries_task = PythonOperator(
-    task_id="fetch_summaries",
-    python_callable=fetch_summaries,
-    dag=dag,
-)
-
-send_email_task = PythonOperator(
-    task_id="send_email",
-    python_callable=send_email,
-    dag=dag,
-)
-
-# Define task dependencies
 fetch_users_task >> fetch_summaries_task >> send_email_task
