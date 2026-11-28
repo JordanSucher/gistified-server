@@ -20,11 +20,9 @@ DB_CONN = {
     "port": "5432",
 }
 
-MAILJET_API_KEY = os.getenv("MJ_APIKEY_PUBLIC")
-MAILJET_API_SECRET = os.getenv("MJ_APIKEY_PRIVATE")
-# Sender must be verified in Mailjet; set MAILJET_SENDER_EMAIL in the server .env
-MAILJET_SENDER_EMAIL = os.getenv("MAILJET_SENDER_EMAIL")
-MAILJET_SENDER_NAME = "Gistified"
+# Sent with Resend (resend.com). The sender's domain must be verified there.
+RESEND_API_KEY = os.getenv("RESEND_API_KEY")
+DIGEST_FROM = os.getenv("DIGEST_FROM", "Gistified <digest@jordansucher.com>")
 SITE_URL = os.getenv("GISTIFIED_SITE_URL", "https://podcasts.jordansucher.com")
 
 # Weekly digests go out on this day (Monday=0 ... Sunday=6), with the past 7 days.
@@ -196,7 +194,7 @@ def _plain_text(digest, note):
 
 
 def send_email(**kwargs):
-    """Send each digest with Mailjet. Trigger with conf {"dry_run": true} to only
+    """Send each digest with Resend. Trigger with conf {"dry_run": true} to only
     write the emails to /tmp/digest_preview_*.html."""
     conf = (kwargs.get("dag_run") and kwargs["dag_run"].conf) or {}
     digests = kwargs["ti"].xcom_pull(task_ids="fetch_summaries", key="digests") or []
@@ -204,8 +202,8 @@ def send_email(**kwargs):
         logging.info("No summaries to send. Skipping email.")
         return
 
-    if not conf.get("dry_run") and not MAILJET_SENDER_EMAIL:
-        raise RuntimeError("MAILJET_SENDER_EMAIL is not set in the server .env")
+    if not conf.get("dry_run") and not RESEND_API_KEY:
+        raise RuntimeError("RESEND_API_KEY is not set in the server .env")
 
     failures = 0
     for digest in digests:
@@ -221,18 +219,18 @@ def send_email(**kwargs):
             continue
 
         response = requests.post(
-            "https://api.mailjet.com/v3.1/send",
-            auth=(MAILJET_API_KEY, MAILJET_API_SECRET),
-            json={"Messages": [{
-                "From": {"Email": MAILJET_SENDER_EMAIL, "Name": MAILJET_SENDER_NAME},
-                "To": [{"Email": email}],
-                "Subject": subject,
-                "TextPart": _plain_text(digest, note),
-                "HTMLPart": html,
-            }]},
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {RESEND_API_KEY}"},
+            json={
+                "from": DIGEST_FROM,
+                "to": [email],
+                "subject": subject,
+                "html": html,
+                "text": _plain_text(digest, note),
+            },
             timeout=30,
         )
-        if response.status_code != 200:
+        if response.status_code not in (200, 201):
             failures += 1
             logging.error(f"Failed to send digest to user {digest['user']['id']}: {response.text[:300]}")
         else:
