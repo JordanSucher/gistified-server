@@ -65,6 +65,8 @@ def fetch_users(**kwargs):
 
     if conf.get("only_email"):
         users = [u for u in users if u["email"] == conf["only_email"]]
+    if conf.get("only_user_id"):
+        users = [u for u in users if u["id"] == int(conf["only_user_id"])]
     logging.info(f"{len(users)} users due a digest ({', '.join(prefs)})")
     kwargs["ti"].xcom_push(key="users", value=users)
     return len(users)
