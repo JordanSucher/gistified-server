@@ -6,6 +6,9 @@ import feedparser
 from pydub import AudioSegment
 import re
 import openai
+import time
+import json
+import hashlib
 
 # Database connection settings
 DB_CONN = {
@@ -20,6 +23,233 @@ DB_CONN = {
 AUDIO_DIR = "/opt/airflow/data/audio"
 TRANSCRIPT_DIR = "/opt/airflow/data/transcripts"
 SUMMARY_DIR = "/opt/airflow/data/summaries"
+
+# Groq: OpenAI-compatible API with a free tier. Models can be overridden in .env.
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+TRANSCRIBE_MODEL = os.getenv("GROQ_TRANSCRIBE_MODEL", "whisper-large-v3-turbo")
+# Tried in order: when one model hits its daily limit, the next one is used.
+SUMMARY_MODELS = [
+    m.strip()
+    for m in os.getenv("GROQ_SUMMARY_MODELS", "openai/gpt-oss-120b,openai/gpt-oss-20b").split(",")
+    if m.strip()
+]
+# The free tier caps tokens per minute, so long transcripts are summarized in parts.
+SUMMARY_PART_CHARS = int(os.getenv("SUMMARY_PART_CHARS", "16000"))
+# Waits longer than this (a daily limit, not a per-minute one) fail the task instead.
+MAX_RATE_LIMIT_WAIT_SECONDS = 120
+RATE_LIMIT_ATTEMPTS = 6
+# Files left behind by failed runs are deleted after this long.
+LEFTOVER_FILE_MAX_AGE_HOURS = 24
+# Episodes already in the database but still without a summary are processed again
+# on later runs, as long as they were published within this many days.
+RETRY_UNSUMMARIZED_DAYS = int(os.getenv("RETRY_UNSUMMARIZED_DAYS", "14"))
+
+SUMMARY_SYSTEM_PROMPT = """
+    You are an insightful and succinct podcast summarizer.
+    Summarize in 500 words or less, following the pareto principle.
+    Correct misspellings, especially names.
+    Ignore advertisements.
+
+    Format as JSON with:
+    {
+        "takeaways": [5-10 key points],
+        "quotes": [3 interesting quotes with attribution],
+        "summary": [2-3 paragraphs]
+    }
+
+    Every list item must be a plain string, never an object. Write each quote as
+    "\u201cquote text\u201d \u2013 Speaker Name".
+
+    Respond with only the JSON object.
+"""
+
+PART_NOTES_SYSTEM_PROMPT = """
+    You are taking notes on one part of a podcast transcript.
+    List the key points and notable facts, plus 1-2 memorable quotes with the
+    speaker's name if it is known. Correct misspellings, especially names.
+    Ignore advertisements. Use plain bullet points, under 300 words.
+"""
+
+
+def get_llm_client():
+    """Groq client; rate-limit retries are handled by call_with_rate_limit_retry."""
+    return openai.OpenAI(
+        api_key=os.getenv("GROQ_API_KEY"),
+        base_url=GROQ_BASE_URL,
+        max_retries=2,
+        timeout=300,
+    )
+
+
+def _retry_after_seconds(error):
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    try:
+        return float(headers.get("retry-after"))
+    except (TypeError, ValueError):
+        return None
+
+
+def call_with_rate_limit_retry(make_request):
+    """Run make_request, waiting out short (per-minute) rate limits."""
+    for attempt in range(1, RATE_LIMIT_ATTEMPTS + 1):
+        try:
+            return make_request()
+        except openai.RateLimitError as e:
+            wait = _retry_after_seconds(e)
+            if wait is None:
+                wait = min(60, 5 * 2 ** attempt)
+            if wait > MAX_RATE_LIMIT_WAIT_SECONDS or attempt == RATE_LIMIT_ATTEMPTS:
+                raise
+            logging.warning(f"Rate limited; waiting {wait:.0f}s (attempt {attempt}/{RATE_LIMIT_ATTEMPTS})")
+            time.sleep(wait)
+
+
+def _chat(client, system_prompt, user_content, max_output_tokens):
+    """Chat completion across SUMMARY_MODELS, moving on when one is out of quota."""
+    last_error = None
+    for model in SUMMARY_MODELS:
+        extra = {"reasoning_effort": "low"} if "gpt-oss" in model else {}
+        try:
+            response = call_with_rate_limit_retry(
+                lambda: client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_content},
+                    ],
+                    max_completion_tokens=max_output_tokens,
+                    extra_body=extra or None,
+                )
+            )
+            return response.choices[0].message.content
+        except openai.RateLimitError as e:
+            logging.warning(f"{model} is out of quota, trying the next model: {e}")
+            last_error = e
+    raise last_error
+
+
+def _split_text(text, max_chars):
+    parts = []
+    while len(text) > max_chars:
+        cut = text.rfind(" ", 0, max_chars)
+        if cut <= 0:
+            cut = max_chars
+        parts.append(text[:cut])
+        text = text[cut:].lstrip()
+    if text:
+        parts.append(text)
+    return parts
+
+
+def _strip_code_fence(text):
+    if not isinstance(text, str):
+        return text
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        stripped = stripped.split("\n", 1)[1] if "\n" in stripped else ""
+        if stripped.rstrip().endswith("```"):
+            stripped = stripped.rstrip()[:-3]
+    return stripped.strip()
+
+
+
+def _file_stem(url):
+    """Unique file name for an episode. Many feeds end every URL with the same
+    name (e.g. .../audio.mp3), so add a short hash of the full URL."""
+    base = re.sub(r'[^\w\-_]', '_', os.path.basename(url))[:80]
+    return f"{base}_{hashlib.sha1(url.encode()).hexdigest()[:10]}"
+
+def _item_to_text(item):
+    if item is None:
+        return ""
+    if isinstance(item, str):
+        return item.strip()
+    if isinstance(item, (int, float, bool)):
+        return str(item)
+    if isinstance(item, list):
+        return " ".join(t for t in (_item_to_text(i) for i in item) if t)
+    if isinstance(item, dict):
+        text = next((item[k] for k in ("quote", "text", "content", "point", "takeaway") if item.get(k)), None)
+        who = next((item[k] for k in ("attribution", "speaker", "author", "source") if item.get(k)), None)
+        if text is not None:
+            body = _item_to_text(text).strip('"\u201c\u201d')
+            return f"\u201c{body}\u201d \u2013 {_item_to_text(who)}" if who else _item_to_text(text)
+        return " \u2013 ".join(t for t in (_item_to_text(v) for v in item.values()) if t)
+    return str(item)
+
+
+def _to_list(value, split_paragraphs=False):
+    if value is None:
+        return []
+    if isinstance(value, str):
+        if split_paragraphs:
+            return [p.strip() for p in re.split(r"\n\s*\n", value) if p.strip()]
+        return [value.strip()] if value.strip() else []
+    if isinstance(value, list):
+        return [t for t in (_item_to_text(v) for v in value) if t]
+    text = _item_to_text(value)
+    return [text] if text else []
+
+
+def normalize_summary_json(text):
+    """Return the summary as JSON in the website's format (lists of strings).
+    Raises ValueError if the model's reply isn't a JSON object."""
+    try:
+        data = json.loads(_strip_code_fence(text))
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"Summary is not valid JSON: {e}")
+    if not isinstance(data, dict):
+        raise ValueError("Summary JSON is not an object")
+    normalized = {
+        "takeaways": _to_list(data.get("takeaways")),
+        "quotes": _to_list(data.get("quotes")),
+        "summary": _to_list(data.get("summary"), split_paragraphs=True),
+    }
+    if not normalized["takeaways"] or not normalized["summary"]:
+        raise ValueError("Summary JSON is missing takeaways or summary")
+    return json.dumps(normalized, ensure_ascii=False, indent=2)
+
+
+def summarize_transcript(client, transcript):
+    """Summarize a transcript, in parts when it is too long for one request."""
+    if len(transcript) <= SUMMARY_PART_CHARS:
+        return normalize_summary_json(_chat(client, SUMMARY_SYSTEM_PROMPT, transcript, 2000))
+
+    parts = _split_text(transcript, SUMMARY_PART_CHARS)
+    notes = []
+    for i, part in enumerate(parts, 1):
+        logging.info(f"Taking notes on part {i}/{len(parts)}")
+        notes.append(_chat(client, PART_NOTES_SYSTEM_PROMPT, part, 700))
+
+    combined = "\n\n".join(f"Part {i}:\n{n}" for i, n in enumerate(notes, 1))
+    return normalize_summary_json(_chat(
+        client,
+        SUMMARY_SYSTEM_PROMPT,
+        "These are notes taken on each part of one podcast episode, in order:\n\n" + combined,
+        2000,
+    ))
+
+
+def remove_leftover_files(max_age_hours=LEFTOVER_FILE_MAX_AGE_HOURS):
+    """Delete pipeline files older than max_age_hours (left behind by failed runs)."""
+    cutoff = time.time() - max_age_hours * 3600
+    removed, freed = 0, 0
+    for directory in (AUDIO_DIR, TRANSCRIPT_DIR, SUMMARY_DIR):
+        if not os.path.isdir(directory):
+            continue
+        for name in os.listdir(directory):
+            path = os.path.join(directory, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    size = os.path.getsize(path)
+                    os.remove(path)
+                    removed += 1
+                    freed += size
+            except FileNotFoundError:
+                pass
+    logging.info(f"Removed {removed} leftover files ({freed / 1e9:.2f} GB)")
+    return {"removed": removed, "bytes_freed": freed}
 
 
 def fetch_podcasts_from_db():
@@ -110,16 +340,26 @@ def insert_episode_to_db(episode):
                 if result:
                     return {"id": result[0], "url": result[1], "status": "new"}
                 
-                # Get the ID for existing episodes
+                # Existing episode: process it again if an earlier run failed before
+                # its summary was stored (and it is recent enough to be worth it).
                 cur.execute(
-                    "SELECT id FROM \"Episode\" WHERE url = %s",
-                    (episode["episode_url"],)
+                    """
+                    SELECT e.id,
+                           NOT EXISTS (SELECT 1 FROM "Summary" s WHERE s."episodeId" = e.id)
+                           AND e."publishedAt" > now() - make_interval(days => %s)
+                    FROM "Episode" e WHERE e.url = %s
+                    """,
+                    (RETRY_UNSUMMARIZED_DAYS, episode["episode_url"])
                 )
-                existing_id = cur.fetchone()
-                
+                existing = cur.fetchone()
+
+                if existing and existing[1]:
+                    logging.info(f"Retrying episode without a summary: {episode['episode_url']}")
+                    return {"id": existing[0], "url": episode["episode_url"], "status": "new"}
+
                 return {
-                    "id": existing_id[0] if existing_id else None, 
-                    "url": episode["episode_url"], 
+                    "id": existing[0] if existing else None,
+                    "url": episode["episode_url"],
                     "status": "exists"
                 }
         
@@ -144,7 +384,7 @@ def process_audio_for_episode(episode):
 
     try:
         episode_url = episode["url"]
-        safe_filename = re.sub(r'[^\w\-_]', '_', os.path.basename(episode_url))
+        safe_filename = _file_stem(episode_url)
         local_path = os.path.join(AUDIO_DIR, safe_filename)
 
         # Download
@@ -167,7 +407,8 @@ def process_audio_for_episode(episode):
         for i, start in enumerate(range(0, len(audio), chunk_size_ms)):
             chunk = audio[start:start + chunk_size_ms]
             chunk_path = f"{local_path}_chunk_{i}.mp3"
-            chunk.export(chunk_path, format="mp3")
+            # 64 kbps keeps a 15-minute chunk near 7 MB, under Groq's 25 MB upload limit
+            chunk.export(chunk_path, format="mp3", bitrate="64k")
             chunks.append(chunk_path)
 
         return {
@@ -209,7 +450,7 @@ def transcribe_audio_for_episode(audio_info):
         try: 
             logging.info(f"Transcribing audio for: {audio_info['episode_url']}")
 
-            client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+            client = get_llm_client()
             transcripts = []
 
             for chunk_path in audio_info["chunk_paths"]:
@@ -217,19 +458,22 @@ def transcribe_audio_for_episode(audio_info):
                 if not os.path.exists(chunk_path):
                     raise ValueError(f"Audio chunk not found: {chunk_path}")
 
-                with open(chunk_path, "rb") as audio_file:
-                    response = client.audio.transcriptions.create(
-                        model="whisper-1",
-                        file=audio_file,
-                    )
-                    transcripts.append(response.text)
+                def transcribe_chunk(path=chunk_path):
+                    with open(path, "rb") as audio_file:
+                        return client.audio.transcriptions.create(
+                            model=TRANSCRIBE_MODEL,
+                            file=audio_file,
+                        )
+
+                response = call_with_rate_limit_retry(transcribe_chunk)
+                transcripts.append(response.text)
 
             if not transcripts:
                 raise ValueError(f"No transcripts generated for: {audio_info['episode_url']}")
 
             # Save combined transcript
             full_transcript = " ".join(transcripts)
-            safe_filename = re.sub(r'[^\w\-_]', '_', os.path.basename(audio_info["episode_url"]))
+            safe_filename = _file_stem(audio_info["episode_url"])
             transcript_path = os.path.join(TRANSCRIPT_DIR, f"{safe_filename}.txt")
             
             with open(transcript_path, "w") as f:
@@ -268,7 +512,7 @@ def generate_summary_for_episode(transcript_info):
 
         try: 
             logging.info(f"Generating summary for: {transcript_info['episode_url']}")
-            client = openai.OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+            client = get_llm_client()
             
             with open(transcript_info["transcript_path"], "r") as f:
                 transcript = f.read()
@@ -277,28 +521,8 @@ def generate_summary_for_episode(transcript_info):
                     raise ValueError("Empty transcript")
 
 
-                response = client.chat.completions.create(
-                    model="gpt-4o-mini",
-                    messages=[
-                        {"role": "system", "content": """
-                            You are an insightful and succinct podcast summarizer. 
-                            Summarize in 500 words or less, following the pareto principle.
-                            Correct misspellings, especially names. 
-                            Ignore advertisements.
-
-                            Format as JSON with:
-                            {
-                                "takeaways": [5-10 key points],
-                                "quotes": [3 interesting quotes with attribution],
-                                "summary": [2-3 paragraphs]
-                            }
-                        """}, 
-                        {"role": "user", "content": transcript}
-                    ]
-                )
-
-                summary = response.choices[0].message.content
-                safe_filename = re.sub(r'[^\w\-_]', '_', os.path.basename(transcript_info["episode_url"]))
+                summary = summarize_transcript(client, transcript)
+                safe_filename = _file_stem(transcript_info["episode_url"])
                 summary_path = os.path.join(SUMMARY_DIR, f"{safe_filename}.json")
 
                 with open(summary_path, "w") as f:
@@ -373,3 +597,46 @@ def store_summary_for_episode(summary_info):
         except Exception as e:
             logging.error(f"Failed to store summary: {str(e)}")
             raise
+
+
+
+def run_step_or_skip(step_name, step, step_input):
+    """Run one per-episode step. If it fails, log it, delete that episode's files and
+    return a "skipped" result, so the other episodes in the run carry on. The
+    episode still has no summary, so the next run tries it again."""
+    try:
+        return step(step_input)
+    except Exception as e:
+        info = step_input or {}
+        url = info.get("episode_url") or info.get("url")
+        logging.exception(f"{step_name} failed for {url}; it will be retried on the next run")
+        paths = list(info.get("chunk_paths") or []) + list(info.get("audio_paths") or [])
+        paths += [info.get("main_audio_path"), info.get("transcript_path"), info.get("summary_path")]
+        for path in paths:
+            if path and os.path.exists(path):
+                os.remove(path)
+        return {
+            "episode_url": url,
+            "main_audio_path": None,
+            "chunk_paths": [],
+            "audio_paths": [],
+            "transcript_path": None,
+            "summary_path": None,
+            "status": "skipped",
+            "error": f"{step_name}: {e}",
+        }
+
+
+def report_episode_results(results):
+    """Log what happened to each episode, and fail the run (after all the work is
+    done) if any episode failed, so failures show up in the Airflow UI."""
+    results = [r for r in results if r]
+    stored = [r for r in results if r.get("status") == "stored"]
+    failed = [r for r in results if r.get("error")]
+    logging.info(f"Episodes: {len(stored)} summaries stored, {len(failed)} failed, "
+                 f"{len(results) - len(stored) - len(failed)} skipped (already summarized)")
+    for r in failed:
+        logging.error(f"Failed: {r.get('episode_url')} -> {r['error']}")
+    if failed:
+        raise RuntimeError(f"{len(failed)} episode(s) failed; they will be retried on the next run")
+    return {"stored": len(stored), "failed": 0}

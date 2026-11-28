@@ -2,7 +2,7 @@ from airflow.decorators import dag, task
 from datetime import datetime, timedelta
 import os
 from typing import TypedDict, List, Optional
-from utils.dag_functions import fetch_podcasts_from_db, get_podcast_episodes_from_feed, flatten_episodes_from_nested_list, insert_episode_to_db, process_audio_for_episode, transcribe_audio_for_episode, generate_summary_for_episode, store_summary_for_episode
+from utils.dag_functions import fetch_podcasts_from_db, get_podcast_episodes_from_feed, flatten_episodes_from_nested_list, insert_episode_to_db, process_audio_for_episode, transcribe_audio_for_episode, generate_summary_for_episode, store_summary_for_episode, remove_leftover_files, run_step_or_skip, report_episode_results
 
 # Type definitions for better type checking
 class PodcastFeed(TypedDict):
@@ -80,6 +80,11 @@ def process_podcasts():
     """
     
     @task
+    def cleanup_leftover_files() -> dict:
+        """Delete files that failed runs left behind, so the disk can't fill up"""
+        return remove_leftover_files()
+
+    @task
     def fetch_podcasts() -> List[PodcastFeed]:
         """Fetch podcast feeds from the database"""
         return fetch_podcasts_from_db()
@@ -102,25 +107,38 @@ def process_podcasts():
     @task
     def process_audio(episode: InsertedEpisode) -> AudioProcessingResult:
         """Download and split audio for single episode"""
-        return process_audio_for_episode(episode)
+        return run_step_or_skip("process_audio", process_audio_for_episode, episode)
 
     @task
     def transcribe_audio(audio_info: AudioProcessingResult) -> TranscriptionResult:
         """Generate transcript for single episode"""
-        return transcribe_audio_for_episode(audio_info)
+        return run_step_or_skip("transcribe_audio", transcribe_audio_for_episode, audio_info)
 
     @task
     def generate_summary(transcript_info: TranscriptionResult) -> SummaryResult:
         """Generate summary for single episode"""
-        return generate_summary_for_episode(transcript_info)
+        return run_step_or_skip("generate_summary", generate_summary_for_episode, transcript_info)
 
     @task
-    def store_summary(summary_info: SummaryResult) -> None:
+    def store_summary(summary_info: SummaryResult) -> dict:
         """Store summary and clean up files"""
-        store_summary_for_episode(summary_info)
+        if not summary_info or summary_info.get("status") == "skipped":
+            store_summary_for_episode(summary_info)  # logs the skip
+            return summary_info
+        result = run_step_or_skip("store_summary", store_summary_for_episode, summary_info)
+        if result and result.get("error"):
+            return result
+        return {"episode_url": summary_info.get("episode_url"), "status": "stored"}
+
+    @task
+    def report_results(results: List[dict]) -> dict:
+        """Summarize the run; fails (without blocking anything) if any episode failed"""
+        return report_episode_results(results)
 
     # Define the task flow
+    cleanup = cleanup_leftover_files()
     podcasts = fetch_podcasts()
+    cleanup >> podcasts
     episodes = get_podcast_episodes.expand(podcast=podcasts)
 
     # Flatten the nested list of episodes
@@ -131,7 +149,8 @@ def process_podcasts():
     audio_files = process_audio.expand(episode=new_episodes)
     transcripts = transcribe_audio.expand(audio_info=audio_files)
     summaries = generate_summary.expand(transcript_info=transcripts)
-    store_summary.expand(summary_info=summaries)
+    stored = store_summary.expand(summary_info=summaries)
+    report_results(stored)
 
 # Create the DAG
 dag = process_podcasts()

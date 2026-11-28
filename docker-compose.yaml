@@ -40,7 +40,7 @@ services:
         - ./airflow/data:/opt/airflow/data  # Mounted transcript and audio storage
         - ./airflow/requirements.txt:/requirements.txt  # Install Airflow dependencies
         ports:
-        - "8080:8080"
+        - "127.0.0.1:8080:8080"
         command: ["airflow", "webserver"]
 
     ### Airflow Scheduler (Executes DAGs) ###
