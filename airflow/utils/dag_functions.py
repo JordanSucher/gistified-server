@@ -344,6 +344,27 @@ def insert_episode_to_db(episode):
     try: 
         with psycopg2.connect(**DB_CONN) as conn:
             with conn.cursor() as cur:
+                # Feeds sometimes change an episode's audio link (a new tracking
+                # prefix, say). If this URL is new but the podcast already has an
+                # episode with the same title and date, move that episode to the new
+                # URL instead of storing (and summarizing) the episode a second time.
+                cur.execute('SELECT 1 FROM "Episode" WHERE url = %s', (episode["episode_url"],))
+                if not cur.fetchone():
+                    cur.execute(
+                        """
+                        SELECT e.id FROM "Episode" e
+                        WHERE e."publicationId" = %s AND e.title = %s AND e."publishedAt" = %s
+                        ORDER BY EXISTS (SELECT 1 FROM "Summary" s WHERE s."episodeId" = e.id) DESC, e.id
+                        LIMIT 1
+                        """,
+                        (episode["publication_id"], episode["episode_title"], episode["episode_pub_date"]),
+                    )
+                    same = cur.fetchone()
+                    if same:
+                        logging.info(f"Episode {same[0]} has a new URL; updating it to {episode['episode_url']}")
+                        cur.execute('UPDATE "Episode" SET url = %s WHERE id = %s', (episode["episode_url"], same[0]))
+                        conn.commit()
+
                 cur.execute(
                     """
                     INSERT INTO \"Episode\" (title, description, url, \"publicationId\", \"publishedAt\")
