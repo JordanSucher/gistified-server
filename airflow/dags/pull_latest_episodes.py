@@ -2,6 +2,7 @@ from airflow.decorators import dag, task
 from datetime import datetime, timedelta
 import os
 from typing import TypedDict, List, Optional
+from utils.alerts import notify_failure
 from utils.dag_functions import fetch_podcasts_from_db, get_podcast_episodes_from_feed, flatten_episodes_from_nested_list, insert_episode_to_db, process_audio_for_episode, transcribe_audio_for_episode, generate_summary_for_episode, store_summary_for_episode, remove_leftover_files, run_step_or_skip, report_episode_results
 
 # Type definitions for better type checking
@@ -68,6 +69,7 @@ for directory in [AUDIO_DIR, TRANSCRIPT_DIR, SUMMARY_DIR]:
     tags=['podcast'],
     max_active_runs=1,
     max_active_tasks=3,
+    on_failure_callback=notify_failure,
     default_args={
         'retries': 1,
         'retry_delay': timedelta(minutes=5),

@@ -708,10 +708,15 @@ def report_episode_results(results):
         logging.error(f"Failed: {r.get('episode_url')} -> {r['error']}")
     if failed:
         counts = _record_failed_attempts([r.get("episode_url") for r in failed if r.get("episode_url")])
+        given_up = []
         for r in failed:
             n = counts.get(r.get("episode_url"), 0)
             if n >= MAX_EPISODE_ATTEMPTS:
                 logging.error(f"{r.get('episode_url')} has failed {n} times and won't be retried")
                 mark_episode_failed(r.get("episode_url"), r["error"])
-        raise RuntimeError(f"{len(failed)} episode(s) failed; they will be retried on the next run")
+                given_up.append(r.get("episode_url"))
+        if given_up:
+            # Fails the run, which emails an alert (utils/alerts.py)
+            raise RuntimeError(f"Gave up on {len(given_up)} episode(s) after {MAX_EPISODE_ATTEMPTS} failed attempts: {', '.join(given_up)}")
+        logging.warning(f"{len(failed)} episode(s) failed; they will be retried on the next run")
     return {"stored": len(stored), "failed": 0}

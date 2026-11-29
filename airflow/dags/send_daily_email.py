@@ -9,6 +9,7 @@ import random
 import psycopg2
 import requests
 
+from utils.alerts import notify_failure
 from utils.dag_functions import get_llm_client, _chat, _strip_code_fence
 
 # Database connection settings
@@ -255,6 +256,7 @@ dag = DAG(
     description="Daily digest email; weekly digest users get theirs on Sundays.",
     schedule_interval="0 15 * * *",  # every day at 15:00 UTC
     catchup=False,
+    on_failure_callback=notify_failure,
 )
 
 fetch_users_task = PythonOperator(task_id="fetch_users", python_callable=fetch_users, dag=dag)
