@@ -655,6 +655,26 @@ def run_step_or_skip(step_name, step, step_input):
         }
 
 
+def mark_episode_failed(url, error):
+    """Record in the database that we gave up on an episode, so the site can say so
+    instead of showing it as still summarizing. It is a summary row with status
+    "processing" and content {"failed": true}; the site only shows "published" ones."""
+    if not url:
+        return
+    with psycopg2.connect(**DB_CONN) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO "Summary" (content, "episodeId", status)
+                SELECT %s, e.id, 'processing' FROM "Episode" e
+                WHERE e.url = %s
+                  AND NOT EXISTS (SELECT 1 FROM "Summary" s WHERE s."episodeId" = e.id)
+                """,
+                (json.dumps({"failed": True, "error": str(error)[:300]}), url),
+            )
+        conn.commit()
+
+
 def report_episode_results(results):
     """Log what happened to each episode, and fail the run (after all the work is
     done) if any episode failed, so failures show up in the Airflow UI."""
@@ -671,5 +691,6 @@ def report_episode_results(results):
             n = counts.get(r.get("episode_url"), 0)
             if n >= MAX_EPISODE_ATTEMPTS:
                 logging.error(f"{r.get('episode_url')} has failed {n} times and won't be retried")
+                mark_episode_failed(r.get("episode_url"), r["error"])
         raise RuntimeError(f"{len(failed)} episode(s) failed; they will be retried on the next run")
     return {"stored": len(stored), "failed": 0}
