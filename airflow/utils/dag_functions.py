@@ -40,9 +40,30 @@ MAX_RATE_LIMIT_WAIT_SECONDS = 120
 RATE_LIMIT_ATTEMPTS = 6
 # Files left behind by failed runs are deleted after this long.
 LEFTOVER_FILE_MAX_AGE_HOURS = 24
-# Episodes already in the database but still without a summary are processed again
-# on later runs, as long as they were published within this many days.
-RETRY_UNSUMMARIZED_DAYS = int(os.getenv("RETRY_UNSUMMARIZED_DAYS", "14"))
+# Each run looks at the newest few episodes of every subscribed podcast. Any of them
+# still without a summary is processed again, however old, until it has failed this
+# many times (failures are counted in the Airflow Variable below).
+EPISODES_PER_FEED = 3
+MAX_EPISODE_ATTEMPTS = int(os.getenv("MAX_EPISODE_ATTEMPTS", "3"))
+FAILED_ATTEMPTS_VARIABLE = "episode_failed_attempts"
+
+
+def _failed_attempts():
+    from airflow.models import Variable
+    try:
+        return Variable.get(FAILED_ATTEMPTS_VARIABLE, default_var={}, deserialize_json=True) or {}
+    except Exception as e:
+        logging.warning(f"Could not read {FAILED_ATTEMPTS_VARIABLE}: {e}")
+        return {}
+
+
+def _record_failed_attempts(urls):
+    from airflow.models import Variable
+    counts = _failed_attempts()
+    for url in urls:
+        counts[url] = counts.get(url, 0) + 1
+    Variable.set(FAILED_ATTEMPTS_VARIABLE, counts, serialize_json=True)
+    return counts
 
 SUMMARY_SYSTEM_PROMPT = """
     You are an insightful and succinct podcast summarizer.
@@ -256,7 +277,11 @@ def fetch_podcasts_from_db():
     """Fetch all podcast RSS feeds"""
     with psycopg2.connect(**DB_CONN) as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT id, title, \"rssFeedUrl\" FROM \"Publication\"")
+            # Only podcasts someone is subscribed to
+            cur.execute("""
+                SELECT p.id, p.title, p."rssFeedUrl" FROM "Publication" p
+                WHERE EXISTS (SELECT 1 FROM "Subscription" s WHERE s."publicationId" = p.id)
+            """)
             publications = [
                 {"id": row[0], "title": row[1], "rssFeedUrl": row[2]} 
                 for row in cur.fetchall()
@@ -286,7 +311,7 @@ def get_podcast_episodes_from_feed(podcast):
                 "episode_pub_date": entry.published,
                 "episode_url": entry.enclosures[0].href if entry.enclosures else None
             }
-            for entry in feed.entries[:3] if entry.enclosures
+            for entry in feed.entries[:EPISODES_PER_FEED] if entry.enclosures
         ]
     
     except requests.RequestException as e:
@@ -341,19 +366,22 @@ def insert_episode_to_db(episode):
                     return {"id": result[0], "url": result[1], "status": "new"}
                 
                 # Existing episode: process it again if an earlier run failed before
-                # its summary was stored (and it is recent enough to be worth it).
+                # its summary was stored, unless it has already failed too often.
                 cur.execute(
                     """
                     SELECT e.id,
                            NOT EXISTS (SELECT 1 FROM "Summary" s WHERE s."episodeId" = e.id)
-                           AND e."publishedAt" > now() - make_interval(days => %s)
                     FROM "Episode" e WHERE e.url = %s
                     """,
-                    (RETRY_UNSUMMARIZED_DAYS, episode["episode_url"])
+                    (episode["episode_url"],)
                 )
                 existing = cur.fetchone()
 
                 if existing and existing[1]:
+                    attempts = _failed_attempts().get(episode["episode_url"], 0)
+                    if attempts >= MAX_EPISODE_ATTEMPTS:
+                        logging.warning(f"Giving up on {episode['episode_url']} after {attempts} failed attempts")
+                        return {"id": existing[0], "url": episode["episode_url"], "status": "exists"}
                     logging.info(f"Retrying episode without a summary: {episode['episode_url']}")
                     return {"id": existing[0], "url": episode["episode_url"], "status": "new"}
 
@@ -638,5 +666,10 @@ def report_episode_results(results):
     for r in failed:
         logging.error(f"Failed: {r.get('episode_url')} -> {r['error']}")
     if failed:
+        counts = _record_failed_attempts([r.get("episode_url") for r in failed if r.get("episode_url")])
+        for r in failed:
+            n = counts.get(r.get("episode_url"), 0)
+            if n >= MAX_EPISODE_ATTEMPTS:
+                logging.error(f"{r.get('episode_url')} has failed {n} times and won't be retried")
         raise RuntimeError(f"{len(failed)} episode(s) failed; they will be retried on the next run")
     return {"stored": len(stored), "failed": 0}
