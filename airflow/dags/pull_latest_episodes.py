@@ -1,5 +1,6 @@
 from airflow.decorators import dag, task
 from datetime import datetime, timedelta
+import logging
 import os
 from typing import TypedDict, List, Optional
 from utils.alerts import notify_failure
@@ -102,9 +103,31 @@ def process_podcasts():
         return flatten_episodes_from_nested_list(nested_episodes)
 
     @task
-    def insert_episode(episode: Episode) -> InsertedEpisode:
-        """Insert single episode and return info if new"""
-        return insert_episode_to_db(episode)
+    def insert_episodes(episodes: List[Episode]) -> List[InsertedEpisode]:
+        """Store any new episodes and return only the ones that need a summary.
+
+        This is one task rather than one per episode: Airflow spends a few seconds
+        starting each task, and most episodes in a run are already summarized.
+        Only the episodes returned here go through the audio and summary steps."""
+        to_process, failures, seen = [], 0, set()
+        for episode in episodes:
+            # Two podcast entries can share a feed (Hell Gate is in twice). Process
+            # each audio link once, or the copies clean up each other's files.
+            if episode.get("episode_url") in seen:
+                continue
+            seen.add(episode.get("episode_url"))
+            try:
+                result = insert_episode_to_db(episode)
+            except Exception:
+                failures += 1
+                logging.exception(f"Couldn't store episode {episode.get('episode_url')}")
+                continue
+            if result and result.get("status") == "new":
+                to_process.append(result)
+        logging.info(f"{len(to_process)} of {len(episodes)} episodes need a summary")
+        if episodes and failures == len(episodes):
+            raise RuntimeError("Couldn't store any episodes; is the database reachable?")
+        return to_process
 
     @task
     def process_audio(episode: InsertedEpisode) -> AudioProcessingResult:
@@ -145,7 +168,9 @@ def process_podcasts():
 
     # Flatten the nested list of episodes
     flattened = flatten_episodes(episodes)
-    new_episodes = insert_episode.expand(episode=flattened)
+    # When nothing needs a summary, the steps below have no work and Airflow
+    # marks them skipped; the run still succeeds.
+    new_episodes = insert_episodes(flattened)
 
     # Process audio and generate summary
     audio_files = process_audio.expand(episode=new_episodes)

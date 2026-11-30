@@ -65,6 +65,12 @@ def _record_failed_attempts(urls):
     Variable.set(FAILED_ATTEMPTS_VARIABLE, counts, serialize_json=True)
     return counts
 
+# Identify ourselves to podcast hosts the way podcast apps do. Some hosts refuse
+# the generic "python-requests" client name.
+HTTP_HEADERS = {
+    "User-Agent": "Hearsay/1.0 (+" + os.getenv("GISTIFIED_SITE_URL", "https://podcasts.jordansucher.com") + ")"
+}
+
 SUMMARY_SYSTEM_PROMPT = """
     You are an insightful and succinct podcast summarizer.
     Summarize in 500 words or less, following the pareto principle.
@@ -292,12 +298,108 @@ def fetch_podcasts_from_db():
     return publications
 
 
+# Publisher transcripts (the Podcasting 2.0 <podcast:transcript> tag). When a feed
+# links one, we use it instead of downloading and transcribing the audio.
+PODCAST_NS = "{https://podcastindex.org/namespace/1.0}"
+# Preferred formats first: plain text and JSON keep speaker names cleanly.
+TRANSCRIPT_TYPE_RANK = ["text/plain", "application/json", "text/vtt",
+                        "application/x-subrip", "application/srt", "text/srt", "text/html"]
+MIN_TRANSCRIPT_CHARS = 1000
+
+
+def _feed_transcripts(xml_bytes):
+    """Map each item's enclosure URL to its best transcript {"url", "type"}."""
+    import xml.etree.ElementTree as ET
+    found = {}
+    try:
+        root = ET.fromstring(xml_bytes)
+    except ET.ParseError as e:
+        logging.warning(f"Couldn't read transcript tags from feed: {e}")
+        return found
+    for item in root.iter("item"):
+        enclosure = item.find("enclosure")
+        if enclosure is None or not enclosure.get("url"):
+            continue
+        options = [(t.get("type", "").lower().split(";")[0].strip(), t.get("url"))
+                   for t in item.findall(f"{PODCAST_NS}transcript") if t.get("url")]
+        options = [o for o in options if o[0] in TRANSCRIPT_TYPE_RANK]
+        if options:
+            kind, url = min(options, key=lambda o: TRANSCRIPT_TYPE_RANK.index(o[0]))
+            found[enclosure.get("url")] = {"url": url, "type": kind}
+    return found
+
+
+def _transcript_to_text(body, kind):
+    """Turn a transcript file (plain, JSON, VTT, SRT or HTML) into plain text,
+    with speaker names where the file has them."""
+    import html as html_lib
+    if kind == "application/json":
+        data = json.loads(body)
+        lines, last_speaker = [], None
+        for seg in data.get("segments", []):
+            text = (seg.get("body") or "").strip()
+            if not text:
+                continue
+            speaker = seg.get("speaker")
+            if speaker and speaker != last_speaker:
+                lines.append(f"\n{speaker}: {text}")
+                last_speaker = speaker
+            else:
+                lines.append(text)
+        return re.sub(r"[ \t]+", " ", " ".join(lines)).strip()
+    if kind in ("text/vtt", "application/x-subrip", "application/srt", "text/srt"):
+        out, last_speaker = [], None
+        for line in body.splitlines():
+            line = line.strip()
+            if (not line or line.isdigit() or "-->" in line or line.startswith("WEBVTT")
+                    or line.startswith("NOTE") or line.startswith("STYLE")):
+                continue
+            m = re.match(r"<v(?:\.[^ >]*)?\s+([^>]+)>(.*)", line)
+            if m:
+                speaker, line = m.group(1).strip(), m.group(2)
+                if speaker != last_speaker:
+                    line = f"\n{speaker}: {line}"
+                    last_speaker = speaker
+            out.append(re.sub(r"<[^>]+>", "", line))
+        return html_lib.unescape(re.sub(r"[ \t]+", " ", " ".join(out))).strip()
+    if kind == "text/html":
+        text = re.sub(r"(?is)<(script|style).*?</\1>", " ", body)
+        text = re.sub(r"(?i)<br\s*/?>|</p>", "\n", text)
+        text = re.sub(r"<[^>]+>", " ", text)
+        return html_lib.unescape(re.sub(r"[ \t]+", " ", text)).strip()
+    # Plain text: drop lines that are only a timestamp, like "00:00:15"
+    lines = [l for l in body.splitlines()
+             if not re.fullmatch(r"\s*\[?\d{1,2}:\d{2}(:\d{2})?([.,]\d+)?\]?\s*", l)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _fetch_publisher_transcript(episode):
+    """Download and convert the feed's transcript. Returns the text, or None if
+    there isn't a usable one (the caller then transcribes the audio)."""
+    url, kind = episode.get("transcript_url"), episode.get("transcript_type")
+    if not url:
+        return None
+    try:
+        response = requests.get(url, headers=HTTP_HEADERS, timeout=60)
+        response.raise_for_status()
+        response.encoding = response.encoding or "utf-8"
+        text = _transcript_to_text(response.text, kind)
+    except Exception as e:
+        logging.warning(f"Publisher transcript unusable ({url}): {e}; transcribing the audio instead")
+        return None
+    if len(text) < MIN_TRANSCRIPT_CHARS:
+        logging.warning(f"Publisher transcript too short ({len(text)} chars, {url}); transcribing the audio instead")
+        return None
+    return text
+
+
 def get_podcast_episodes_from_feed(podcast):
     """Fetch recent episodes for a single podcast"""
     try: 
-        response = requests.get(podcast["rssFeedUrl"])
+        response = requests.get(podcast["rssFeedUrl"], headers=HTTP_HEADERS, timeout=60)
         response.raise_for_status()
         feed = feedparser.parse(response.text)
+        transcripts = _feed_transcripts(response.content)
 
         if not feed.entries:
             logging.warning(f"No episodes found for {podcast['title']}")
@@ -309,7 +411,9 @@ def get_podcast_episodes_from_feed(podcast):
                 "episode_title": entry.title,
                 "episode_summary": entry.summary,
                 "episode_pub_date": entry.published,
-                "episode_url": entry.enclosures[0].href if entry.enclosures else None
+                "episode_url": entry.enclosures[0].href if entry.enclosures else None,
+                "transcript_url": transcripts.get(entry.enclosures[0].href, {}).get("url"),
+                "transcript_type": transcripts.get(entry.enclosures[0].href, {}).get("type"),
             }
             for entry in feed.entries[:EPISODES_PER_FEED] if entry.enclosures
         ]
@@ -383,8 +487,10 @@ def insert_episode_to_db(episode):
                 result = cur.fetchone()
                 conn.commit()
                 
+                transcript = {"transcript_url": episode.get("transcript_url"),
+                              "transcript_type": episode.get("transcript_type")}
                 if result:
-                    return {"id": result[0], "url": result[1], "status": "new"}
+                    return {"id": result[0], "url": result[1], "status": "new", **transcript}
                 
                 # Existing episode: process it again if an earlier run failed before
                 # its summary was stored, unless it has already failed too often.
@@ -404,7 +510,7 @@ def insert_episode_to_db(episode):
                         logging.warning(f"Giving up on {episode['episode_url']} after {attempts} failed attempts")
                         return {"id": existing[0], "url": episode["episode_url"], "status": "exists"}
                     logging.info(f"Retrying episode without a summary: {episode['episode_url']}")
-                    return {"id": existing[0], "url": episode["episode_url"], "status": "new"}
+                    return {"id": existing[0], "url": episode["episode_url"], "status": "new", **transcript}
 
                 return {
                     "id": existing[0] if existing else None,
@@ -430,6 +536,20 @@ def process_audio_for_episode(episode):
     if not episode.get("url"):
         raise ValueError(f"Invalid episode data received: {episode}")
 
+    text = _fetch_publisher_transcript(episode)
+    if text:
+        transcript_path = os.path.join(TRANSCRIPT_DIR, f"{_file_stem(episode['url'])}.txt")
+        with open(transcript_path, "w") as f:
+            f.write(text)
+        logging.info(f"Using the publisher's transcript ({len(text)} chars) for {episode['url']}")
+        return {
+            "episode_url": episode["url"],
+            "main_audio_path": None,
+            "chunk_paths": [],
+            "transcript_path": transcript_path,
+            "status": "publisher_transcript",
+        }
+
 
     try:
         episode_url = episode["url"]
@@ -437,7 +557,7 @@ def process_audio_for_episode(episode):
         local_path = os.path.join(AUDIO_DIR, safe_filename)
 
         # Download
-        response = requests.get(episode_url, stream=True)
+        response = requests.get(episode_url, stream=True, headers=HTTP_HEADERS, timeout=120)
         response.raise_for_status()
         with open(local_path, "wb") as f:
             for chunk in response.iter_content(chunk_size=8192):
@@ -490,7 +610,18 @@ def transcribe_audio_for_episode(audio_info):
                 "episode_url": audio_info.get("episode_url") if audio_info else None,
                 "transcript_path": None,
                 "audio_paths": [],
-                "status": "skipped"
+                "status": "skipped",
+                # Keep an earlier step's error, so the run counts it as a failure
+                "error": audio_info.get("error") if audio_info else None,
+            }
+
+        if audio_info.get("status") == "publisher_transcript":
+            logging.info(f"Publisher transcript already saved for: {audio_info['episode_url']}")
+            return {
+                "episode_url": audio_info["episode_url"],
+                "transcript_path": audio_info["transcript_path"],
+                "audio_paths": [],
+                "status": "processed",
             }
 
         if not audio_info.get("chunk_paths"):
@@ -553,7 +684,8 @@ def generate_summary_for_episode(transcript_info):
                 "summary_path": None,
                 "audio_paths": [],
                 "transcript_path": None,
-                "status": "skipped"
+                "status": "skipped",
+                "error": transcript_info.get("error") if transcript_info else None,
             }
 
         if not transcript_info.get("transcript_path") or not os.path.exists(transcript_info["transcript_path"]):
