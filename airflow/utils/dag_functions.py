@@ -393,6 +393,25 @@ def _fetch_publisher_transcript(episode):
     return text
 
 
+def _refresh_artwork(podcast, feed):
+    """Shows replace their artwork, and the old image link stops working. Keep the
+    stored link in step with the feed. Never fails the feed step."""
+    image = (feed.feed.get("image") or {}).get("href")
+    if not image or not image.startswith("http"):
+        return
+    try:
+        with psycopg2.connect(**DB_CONN) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    'UPDATE "Publication" SET imageurl = %s WHERE id = %s AND imageurl IS DISTINCT FROM %s',
+                    (image, podcast["id"], image),
+                )
+                if cur.rowcount:
+                    logging.info(f"Updated artwork for {podcast['title']}: {image}")
+    except Exception as e:
+        logging.warning(f"Couldn't update artwork for {podcast['title']}: {e}")
+
+
 def get_podcast_episodes_from_feed(podcast):
     """Fetch recent episodes for a single podcast"""
     try: 
@@ -400,6 +419,7 @@ def get_podcast_episodes_from_feed(podcast):
         response.raise_for_status()
         feed = feedparser.parse(response.text)
         transcripts = _feed_transcripts(response.content)
+        _refresh_artwork(podcast, feed)
 
         if not feed.entries:
             logging.warning(f"No episodes found for {podcast['title']}")
